@@ -7,9 +7,11 @@ stops early if any step fails, and provides `run_workflow()` to execute it.
 
 from typing import Any
 
+from dotenv import load_dotenv
 from langgraph.graph import END, START, StateGraph
 
 from app.workflow.nodes import (
+    assemble_video,
     finalize_output,
     generate_images,
     generate_scenes,
@@ -17,6 +19,7 @@ from app.workflow.nodes import (
     generate_voiceover,
     prepare_content,
     receive_content,
+    translate_to_hindi,
 )
 from app.workflow.state import GraphState
 
@@ -38,8 +41,10 @@ def build_workflow() -> Any:
         ("prepare_content", prepare_content),
         ("generate_scenes", generate_scenes),
         ("generate_images", generate_images),
+        ("translate_to_hindi", translate_to_hindi),
         ("generate_voiceover", generate_voiceover),
         ("generate_subtitles", generate_subtitles),
+        ("assemble_video", assemble_video),
         ("finalize_output", finalize_output),
     ]
 
@@ -74,6 +79,8 @@ slideshow_workflow = build_workflow()
 
 def run_workflow(user_content: str) -> GraphState:
     """Invoke the slideshow workflow with user-provided text and return the final state."""
+    # Reload .env so edits to API keys or models take effect without restarting Streamlit
+    load_dotenv(override=True)
     initial_state: GraphState = {
         "user_content": user_content,
         "narration_script": "",
@@ -82,6 +89,7 @@ def run_workflow(user_content: str) -> GraphState:
         "generated_images": [],
         "generated_audio": "",
         "subtitles": [],
+        "generated_video": "",
         "status": "pending",
         "error_message": None,
     }

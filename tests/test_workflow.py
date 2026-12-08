@@ -1,6 +1,6 @@
 """Simple unit tests for the AutoGen-Studio LangGraph workflow.
 
-All external APIs (Gemini, Cloudflare Workers AI, Sarvam AI) are mocked so
+All external APIs (Groq, Cloudflare Workers AI, Sarvam AI) are mocked so
 these tests run fast and do not consume API credits.
 """
 
@@ -37,6 +37,7 @@ def _base_state(user_content: str = "") -> dict:
         "generated_images": [],
         "generated_audio": "",
         "subtitles": [],
+        "generated_video": "",
         "status": "pending",
         "error_message": None,
     }
@@ -191,38 +192,64 @@ class TestWorkflowNodes(unittest.TestCase):
         self.assertIn("start_time", result["subtitles"][0])
         self.assertIn("end_time", result["subtitles"][0])
 
-    def test_09_finalize_output_validation(self) -> None:
-        """finalize_output verifies files exist on disk before marking completed."""
+    @patch("app.workflow.nodes._probe_media_info")
+    @patch("app.workflow.nodes._get_ffmpeg_executable", return_value="ffmpeg")
+    def test_09_finalize_output_validation(
+        self, _mock_ffmpeg: MagicMock, mock_probe: MagicMock
+    ) -> None:
+        """finalize_output verifies files and media streams exist before marking completed."""
         # Missing files should fail
         missing_state = _base_state()
         missing_state["generated_images"] = ["/nonexistent/scene_1.png"]
-        missing_state["generated_audio"] = "/nonexistent/voiceover_hi.wav"
-        missing_state["subtitles"] = [{"index": 1, "start_time": "00:00:00", "end_time": "00:00:04", "text": "Hi"}]
+        missing_state["generated_audio"] = "/nonexistent/voiceover_hi.mp3"
+        missing_state["subtitles"] = [
+            {"index": 1, "start_time": "00:00:00", "end_time": "00:00:04", "text": "Hi"}
+        ]
+        missing_state["generated_video"] = "/nonexistent/final_video.mp4"
         failed = nodes.finalize_output(missing_state)
         self.assertEqual(failed["status"], "failed")
 
-        # Existing files should succeed
+        # Existing files with valid streams should succeed
+        mock_probe.side_effect = [
+            {"duration_seconds": 4.0, "has_video": False, "has_audio": True},
+            {"duration_seconds": 4.0, "has_video": True, "has_audio": True},
+        ]
         with tempfile.TemporaryDirectory() as tmpdir:
             img = Path(tmpdir) / "scene_1.png"
-            aud = Path(tmpdir) / "voiceover_hi.wav"
+            aud = Path(tmpdir) / "voiceover_hi.mp3"
+            vid = Path(tmpdir) / "final_video.mp4"
+            srt = Path(tmpdir) / "subtitles.srt"
             img.write_bytes(b"png")
-            aud.write_bytes(b"wav")
+            aud.write_bytes(b"mp3")
+            vid.write_bytes(b"mp4")
+            srt.write_text("1\n00:00:00,000 --> 00:00:04,000\nHi\n", encoding="utf-8")
 
-            valid_state = _base_state()
-            valid_state["generated_images"] = [str(img)]
-            valid_state["generated_audio"] = str(aud)
-            valid_state["subtitles"] = missing_state["subtitles"]
-            completed = nodes.finalize_output(valid_state)
-            self.assertEqual(completed["status"], "completed")
-            self.assertIsNone(completed["error_message"])
+            with patch("app.workflow.nodes.SUBTITLES_SRT_PATH", srt):
+                valid_state = _base_state()
+                valid_state["generated_images"] = [str(img)]
+                valid_state["generated_audio"] = str(aud)
+                valid_state["subtitles"] = missing_state["subtitles"]
+                valid_state["generated_video"] = str(vid)
+                completed = nodes.finalize_output(valid_state)
+                self.assertEqual(completed["status"], "completed")
+                self.assertIsNone(completed["error_message"])
 
+    @patch("app.workflow.nodes._probe_media_info")
+    @patch("app.workflow.nodes.subprocess.run")
+    @patch("app.workflow.nodes._get_ffmpeg_executable", return_value="ffmpeg")
     @patch("app.workflow.nodes.SarvamAI")
     @patch("app.workflow.nodes.requests.post")
     @patch("app.workflow.nodes._get_llm")
     def test_10_complete_workflow_execution(
-        self, mock_get_llm: MagicMock, mock_post: MagicMock, mock_sarvam_cls: MagicMock
+        self,
+        mock_get_llm: MagicMock,
+        mock_post: MagicMock,
+        mock_sarvam_cls: MagicMock,
+        _mock_ffmpeg: MagicMock,
+        mock_subprocess_run: MagicMock,
+        mock_probe: MagicMock,
     ) -> None:
-        """run_workflow executes all 7 nodes end-to-end with mocked APIs."""
+        """run_workflow executes all 9 nodes end-to-end with mocked APIs and FFmpeg."""
         scene_list = nodes.SceneList(
             scenes=[
                 nodes.Scene(scene_number=1, description="S1", image_prompt="Prompt 1"),
@@ -253,15 +280,36 @@ class TestWorkflowNodes(unittest.TestCase):
         mock_sarvam.text_to_speech.convert_stream.return_value = iter([b"mp3-bytes"])
         mock_sarvam_cls.return_value = mock_sarvam
 
+        mock_probe.side_effect = [
+            {"duration_seconds": 12.0, "has_video": False, "has_audio": True},
+            {"duration_seconds": 12.0, "has_video": False, "has_audio": True},
+            {"duration_seconds": 12.0, "has_video": True, "has_audio": True},
+        ]
+
         with tempfile.TemporaryDirectory() as tmpdir:
             img_dir = Path(tmpdir) / "images"
             aud_dir = Path(tmpdir) / "audio"
+            vid_dir = Path(tmpdir) / "video"
+            final_vid = vid_dir / "final_video.mp4"
+            srt_file = vid_dir / "subtitles.srt"
+
+            def _fake_ffmpeg_run(*_args, **_kwargs):
+                final_vid.write_bytes(b"fake-mp4-video-audio")
+                return MagicMock(returncode=0, stderr="")
+
+            mock_subprocess_run.side_effect = _fake_ffmpeg_run
+
             with patch("app.workflow.nodes.IMAGES_DIR", img_dir), patch(
                 "app.workflow.nodes.AUDIO_DIR", aud_dir
+            ), patch("app.workflow.nodes.VIDEO_DIR", vid_dir), patch(
+                "app.workflow.nodes.FINAL_VIDEO_PATH", final_vid
+            ), patch("app.workflow.nodes.SUBTITLES_SRT_PATH", srt_file), patch(
+                "app.workflow.graph.load_dotenv"
             ), patch.dict(
                 os.environ,
                 {
-                    "GEMINI_API_KEY": "test-gemini",
+                    "GROQ_API_KEY": "test-groq",
+                    "LLM_MODEL": "openai/gpt-oss-120b",
                     "CLOUDFLARE_ACCOUNT_ID": "acc-123",
                     "CLOUDFLARE_API_TOKEN": "tok-123",
                     "CLOUDFLARE_IMAGE_MODEL": "@cf/black-forest-labs/flux-1-schnell",
@@ -279,6 +327,8 @@ class TestWorkflowNodes(unittest.TestCase):
                 self.assertEqual(result["hindi_script"], "साफ़ हिंदी स्क्रिप्ट।")
                 self.assertEqual(len(result["generated_images"]), 3)
                 self.assertTrue(Path(result["generated_audio"]).is_file())
+                self.assertTrue(Path(result["generated_video"]).is_file())
+                self.assertTrue(srt_file.is_file())
                 self.assertGreaterEqual(len(result["subtitles"]), 1)
 
     @patch("app.workflow.nodes.SarvamAI")

@@ -8,21 +8,25 @@ Each function in this file is a LangGraph "node":
 
 import base64
 import os
+import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import requests
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_groq import ChatGroq
 from pydantic import BaseModel, Field
 from sarvamai import SarvamAI
 from sarvamai.core.api_error import ApiError
 
 from app.workflow.state import GraphState
 
-# Load environment variables from .env into os.environ
-load_dotenv()
+# Load environment variables from .env into os.environ (override stale shell/session values)
+load_dotenv(override=True)
 
 MIN_CONTENT_LENGTH = 50
 MIN_SCENES = 3
@@ -30,6 +34,10 @@ MAX_SCENES = 6
 OUTPUT_DIR = Path("output")
 IMAGES_DIR = OUTPUT_DIR / "images"
 AUDIO_DIR = OUTPUT_DIR / "audio"
+VIDEO_DIR = OUTPUT_DIR / "video"
+FINAL_VIDEO_PATH = VIDEO_DIR / "final_video.mp4"
+SUBTITLES_SRT_PATH = VIDEO_DIR / "subtitles.srt"
+HINDI_FONT_DIR = Path("/usr/share/fonts/truetype/noto")
 
 
 # ---------------------------------------------------------------------------
@@ -38,7 +46,7 @@ AUDIO_DIR = OUTPUT_DIR / "audio"
 
 
 class Scene(BaseModel):
-    """Schema for a single slideshow scene returned by Gemini."""
+    """Schema for a single slideshow scene returned by the LLM."""
 
     scene_number: int = Field(description="Sequential scene number starting at 1.")
     description: str = Field(description="Short summary of what happens in this scene.")
@@ -48,7 +56,7 @@ class Scene(BaseModel):
 
 
 class SceneList(BaseModel):
-    """Wrapper model so Gemini returns a validated list of scenes."""
+    """Wrapper model so the LLM returns a validated list of scenes."""
 
     scenes: list[Scene] = Field(
         description="Between 3 and 6 sequential slideshow scenes."
@@ -68,16 +76,16 @@ def _fail(message: str) -> dict[str, Any]:
     }
 
 
-def _get_llm() -> ChatGoogleGenerativeAI:
-    """Create a LangChain Gemini client from environment variables."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    model = os.getenv("LLM_MODEL", "gemini-2.5-flash")
+def _get_llm() -> ChatGroq:
+    """Create a LangChain Groq client from environment variables."""
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    model = os.getenv("LLM_MODEL", "").strip()
 
-    if not api_key:
-        raise ValueError("GEMINI_API_KEY is missing in .env")
+    if not api_key or not model:
+        raise ValueError("GROQ_API_KEY or LLM_MODEL is missing in .env")
 
-    return ChatGoogleGenerativeAI(
-        google_api_key=api_key,
+    return ChatGroq(
+        api_key=api_key,
         model=model,
         temperature=0.3,
     )
@@ -129,6 +137,89 @@ def _format_timestamp(seconds: float) -> str:
     minutes = (total_seconds % 3600) // 60
     secs = total_seconds % 60
     return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+
+
+def _format_srt_timestamp(seconds: float) -> str:
+    """Format seconds into SRT timestamp format HH:MM:SS,mmm."""
+    total_ms = max(0, int(round(seconds * 1000)))
+    hours = total_ms // 3_600_000
+    minutes = (total_ms % 3_600_000) // 60_000
+    secs = (total_ms % 60_000) // 1000
+    millis = total_ms % 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _get_ffmpeg_executable() -> str:
+    """Return a working FFmpeg executable path from system PATH or imageio-ffmpeg."""
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+
+    try:
+        import imageio_ffmpeg
+
+        bundled_ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        if bundled_ffmpeg and Path(bundled_ffmpeg).is_file():
+            return bundled_ffmpeg
+    except Exception:
+        pass
+
+    raise FileNotFoundError(
+        "FFmpeg executable not found. Install FFmpeg on your system "
+        "(e.g., 'sudo apt install ffmpeg') or install the 'imageio-ffmpeg' Python package."
+    )
+
+
+def _probe_media_info(ffmpeg_exe: str, media_path: Path) -> dict[str, Any]:
+    """Inspect duration and audio/video streams of a media file using FFmpeg."""
+    result = subprocess.run(
+        [ffmpeg_exe, "-i", str(media_path)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    stderr = result.stderr or ""
+    duration_seconds = 0.0
+    match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", stderr)
+    if match:
+        hours, minutes, secs = match.groups()
+        duration_seconds = int(hours) * 3600 + int(minutes) * 60 + float(secs)
+
+    return {
+        "duration_seconds": duration_seconds,
+        "has_video": "Video:" in stderr,
+        "has_audio": "Audio:" in stderr,
+    }
+
+
+def _write_srt_file(
+    subtitles: list[dict[str, Any]], audio_duration: float, srt_path: Path
+) -> None:
+    """Write Hindi subtitle segments to an .srt file paced across audio_duration.
+
+    Note: Timings are evenly estimated across the voiceover duration, not
+    word-level audio-aligned.
+    """
+    segment_count = len(subtitles)
+    segment_duration = audio_duration / segment_count
+    lines: list[str] = []
+
+    for index, sub in enumerate(subtitles, start=1):
+        start_sec = (index - 1) * segment_duration
+        end_sec = audio_duration if index == segment_count else index * segment_duration
+        text = str(sub.get("text", "")).strip()
+        lines.append(
+            f"{index}\n"
+            f"{_format_srt_timestamp(start_sec)} --> {_format_srt_timestamp(end_sec)}\n"
+            f"{text}\n"
+        )
+
+    srt_path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape special characters in a file path for FFmpeg filter arguments."""
+    return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
 
 
 # ---------------------------------------------------------------------------
@@ -384,6 +475,21 @@ def generate_voiceover(state: GraphState) -> dict[str, Any]:
         return _fail(f"Failed to generate Hindi voiceover via Sarvam AI: {exc}")
 
 
+def translate_to_hindi(state: GraphState) -> dict[str, Any]:
+    """Translate the English narration script into Hindi and store in hindi_script."""
+    narration_script = state.get("narration_script", "").strip()
+    if not narration_script:
+        return _fail("Cannot translate to Hindi: narration_script is empty.")
+
+    try:
+        hindi_script = _translate_to_hindi(narration_script)
+        if not hindi_script:
+            return _fail("Hindi translation returned an empty script.")
+        return {"hindi_script": hindi_script}
+    except Exception as exc:
+        return _fail(f"Failed to translate narration script to Hindi: {exc}")
+
+
 def generate_subtitles(state: GraphState) -> dict[str, Any]:
     """Generate segmented Hindi subtitles by reusing state['hindi_script']."""
     hindi_script = state.get("hindi_script", "").strip()
@@ -419,11 +525,122 @@ def generate_subtitles(state: GraphState) -> dict[str, Any]:
         return _fail(f"Failed to generate Hindi subtitles: {exc}")
 
 
+def assemble_video(state: GraphState) -> dict[str, Any]:
+    """Combine generated images, Hindi voiceover, and subtitles into final_video.mp4."""
+    try:
+        ffmpeg_exe = _get_ffmpeg_executable()
+    except FileNotFoundError as exc:
+        return _fail(str(exc))
+
+    images = state.get("generated_images", [])
+    audio_path_str = state.get("generated_audio", "")
+    subtitles = state.get("subtitles", [])
+
+    if not images:
+        return _fail("Cannot assemble video: no generated images found.")
+    missing_images = [img for img in images if not Path(img).is_file()]
+    if missing_images:
+        return _fail(
+            f"Cannot assemble video: missing image file(s): {', '.join(missing_images)}."
+        )
+
+    audio_path = Path(audio_path_str) if audio_path_str else None
+    if not audio_path or not audio_path.is_file():
+        return _fail(f"Cannot assemble video: audio file not found at '{audio_path_str}'.")
+
+    if not subtitles:
+        return _fail("Cannot assemble video: no subtitles found.")
+
+    try:
+        audio_info = _probe_media_info(ffmpeg_exe, audio_path)
+        audio_duration = audio_info["duration_seconds"]
+        if not audio_info["has_audio"] or audio_duration <= 0:
+            return _fail(
+                f"Cannot assemble video: '{audio_path}' does not contain a valid audio stream."
+            )
+
+        VIDEO_DIR.mkdir(parents=True, exist_ok=True)
+        _write_srt_file(subtitles, audio_duration, SUBTITLES_SRT_PATH)
+
+        duration_per_image = audio_duration / len(images)
+        srt_escaped = _escape_ffmpeg_filter_path(SUBTITLES_SRT_PATH.resolve())
+        font_dir_part = (
+            f":fontsdir='{_escape_ffmpeg_filter_path(HINDI_FONT_DIR)}'"
+            if HINDI_FONT_DIR.is_dir()
+            else ""
+        )
+        subtitle_style = (
+            "FontName=Noto Sans Devanagari,FontSize=22,"
+            "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=30"
+        )
+        video_filter = (
+            "scale=1280:720:force_original_aspect_ratio=decrease,"
+            "pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,"
+            "setsar=1,"
+            f"subtitles='{srt_escaped}'{font_dir_part}:force_style='{subtitle_style}'"
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            concat_file = Path(tmpdir) / "concat_images.txt"
+            concat_lines: list[str] = []
+            for img in images:
+                abs_img = str(Path(img).resolve()).replace("'", "'\\''")
+                concat_lines.append(f"file '{abs_img}'")
+                concat_lines.append(f"duration {duration_per_image:.6f}")
+            # FFmpeg concat demuxer requires repeating the final file without duration
+            last_img = str(Path(images[-1]).resolve()).replace("'", "'\\''")
+            concat_lines.append(f"file '{last_img}'")
+            concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_file),
+                "-i",
+                str(audio_path.resolve()),
+                "-vf",
+                video_filter,
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-r",
+                "25",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "44100",
+                "-t",
+                f"{audio_duration:.3f}",
+                "-movflags",
+                "+faststart",
+                str(FINAL_VIDEO_PATH.resolve()),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            if proc.returncode != 0:
+                return _fail(f"FFmpeg failed while assembling video: {proc.stderr[-500:]}")
+
+        return {"generated_video": str(FINAL_VIDEO_PATH)}
+    except subprocess.TimeoutExpired:
+        return _fail("FFmpeg timed out while assembling the final MP4 video.")
+    except Exception as exc:
+        return _fail(f"Failed to assemble video: {exc}")
+
+
 def finalize_output(state: GraphState) -> dict[str, Any]:
-    """Verify all generated slideshow files exist on disk and mark workflow completed."""
+    """Verify all generated slideshow and video files exist and are valid."""
     images = state.get("generated_images", [])
     audio = state.get("generated_audio", "")
     subtitles = state.get("subtitles", [])
+    video = state.get("generated_video", "")
 
     if not images:
         return _fail("Cannot finalize output: no generated images found.")
@@ -434,16 +651,37 @@ def finalize_output(state: GraphState) -> dict[str, Any]:
             f"Cannot finalize output: missing image file(s): {', '.join(missing_images)}."
         )
 
-    if not audio or not Path(audio).is_file():
-        return _fail(f"Cannot finalize output: audio file not found at '{audio}'.")
+    if not audio or not Path(audio).is_file() or Path(audio).stat().st_size == 0:
+        return _fail(f"Cannot finalize output: valid audio file not found at '{audio}'.")
 
-    if not subtitles:
-        return _fail("Cannot finalize output: no subtitles found.")
+    if not subtitles or not SUBTITLES_SRT_PATH.is_file() or SUBTITLES_SRT_PATH.stat().st_size == 0:
+        return _fail("Cannot finalize output: subtitle data or subtitles.srt file is missing.")
+
+    if not video or not Path(video).is_file() or Path(video).stat().st_size == 0:
+        return _fail(f"Cannot finalize output: final MP4 video not found at '{video}'.")
+
+    try:
+        ffmpeg_exe = _get_ffmpeg_executable()
+        audio_info = _probe_media_info(ffmpeg_exe, Path(audio))
+        if not audio_info["has_audio"]:
+            return _fail(f"Cannot finalize output: '{audio}' contains no audio stream.")
+
+        video_info = _probe_media_info(ffmpeg_exe, Path(video))
+        if not video_info["has_video"] or not video_info["has_audio"]:
+            return _fail(
+                f"Cannot finalize output: '{video}' must contain both video and audio streams "
+                f"(has_video={video_info['has_video']}, has_audio={video_info['has_audio']})."
+            )
+    except FileNotFoundError as exc:
+        return _fail(str(exc))
+    except Exception as exc:
+        return _fail(f"Failed to validate final media streams: {exc}")
 
     return {
         "generated_images": images,
         "generated_audio": audio,
         "subtitles": subtitles,
+        "generated_video": video,
         "status": "completed",
         "error_message": None,
     }

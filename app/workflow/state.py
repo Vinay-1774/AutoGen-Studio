@@ -34,6 +34,9 @@ class GraphState(TypedDict):
     # Example item: {"index": 1, "start_time": "00:00:00", "end_time": "00:00:05", "text": "..."}
     subtitles: list[dict[str, Any]]
 
+    # File path to the final assembled MP4 video
+    generated_video: str
+
     # Current workflow status: "pending", "in_progress", "completed", or "failed"
     status: str
 

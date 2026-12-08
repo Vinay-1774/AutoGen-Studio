@@ -26,6 +26,14 @@ def _render_slideshow_result(result: dict[str, Any]) -> None:
     images = result.get("generated_images", [])
     audio_path = result.get("generated_audio", "")
     subtitles = result.get("subtitles", [])
+    video_path = result.get("generated_video", "")
+
+    if video_path:
+        st.subheader("Final Video")
+        if Path(video_path).exists():
+            st.video(video_path)
+        else:
+            st.warning(f"Video file not found: {video_path}")
 
     if narration_script:
         with st.expander("Narration Script", expanded=False):
@@ -96,7 +104,7 @@ def main() -> None:
 
         with st.chat_message("assistant"):
             with st.spinner(
-                "Running LangGraph workflow (script → scenes → images → Hindi voiceover → subtitles)..."
+                "Running LangGraph workflow (script → scenes → images → Hindi voiceover → subtitles → MP4 video)..."
             ):
                 result = run_workflow(prompt)
 
