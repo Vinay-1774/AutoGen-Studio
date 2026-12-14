@@ -1,11 +1,3 @@
-"""LangGraph node functions for the AutoGen-Studio slideshow workflow.
-
-Each function in this file is a LangGraph "node":
-- It takes the current `GraphState` as input.
-- It performs one focused step of the pipeline.
-- It returns a dictionary containing only the state fields it updated.
-"""
-
 import base64
 import os
 import re
@@ -39,17 +31,18 @@ FINAL_VIDEO_PATH = VIDEO_DIR / "final_video.mp4"
 SUBTITLES_SRT_PATH = VIDEO_DIR / "subtitles.srt"
 HINDI_FONT_DIR = Path("/usr/share/fonts/truetype/noto")
 
-
-# ---------------------------------------------------------------------------
-# Pydantic Models for Structured Scene Output
-# ---------------------------------------------------------------------------
-
-
 class Scene(BaseModel):
     """Schema for a single slideshow scene returned by the LLM."""
 
     scene_number: int = Field(description="Sequential scene number starting at 1.")
+    scene_title: str = Field(description="Short 2-5 word title for this slide.")
     description: str = Field(description="Short summary of what happens in this scene.")
+    narration_text: str = Field(
+        description=(
+            "Exact spoken narration sentences for this scene only. "
+            "Plain story text without slide numbers, titles, timestamps, or markdown."
+        )
+    )
     image_prompt: str = Field(
         description="Detailed visual prompt for AI image generation, with no text or watermarks."
     )
@@ -63,9 +56,25 @@ class SceneList(BaseModel):
     )
 
 
-# ---------------------------------------------------------------------------
-# Internal Helpers
-# ---------------------------------------------------------------------------
+class TranslatedScene(BaseModel):
+    """Schema for a single Hindi-translated scene."""
+
+    scene_number: int = Field(description="Matching scene number starting at 1.")
+    scene_title: str = Field(description="Short Hindi title for this slide.")
+    text: str = Field(
+        description=(
+            "Natural spoken Hindi (Devanagari) translation of narration_text only. "
+            "Preserve original facts and punctuation. No slide numbers, titles, or markdown."
+        )
+    )
+
+
+class TranslatedSceneList(BaseModel):
+    """Wrapper model so the LLM returns all translated scenes in order."""
+
+    segments: list[TranslatedScene] = Field(
+        description="Ordered list of translated narration segments matching the input scenes."
+    )
 
 
 def _fail(message: str) -> dict[str, Any]:
@@ -78,8 +87,8 @@ def _fail(message: str) -> dict[str, Any]:
 
 def _get_llm() -> ChatGroq:
     """Create a LangChain Groq client from environment variables."""
-    api_key = os.getenv("GROQ_API_KEY", "").strip()
-    model = os.getenv("LLM_MODEL", "").strip()
+    api_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    model = (os.getenv("LLM_MODEL") or "").strip()
 
     if not api_key or not model:
         raise ValueError("GROQ_API_KEY or LLM_MODEL is missing in .env")
@@ -91,22 +100,18 @@ def _get_llm() -> ChatGroq:
     )
 
 
-def _translate_to_hindi(text: str) -> str:
-    """Translate the narration script into natural, clear Hindi."""
-    llm = _get_llm()
-    messages = [
-        SystemMessage(
-            content=(
-                "You are a professional Hindi translator. Translate the given "
-                "narration script into natural, spoken Hindi (Devanagari script). "
-                "Preserve all facts and meaning accurately without adding new information. "
-                "Return only the Hindi text."
-            )
-        ),
-        HumanMessage(content=text),
-    ]
-    response = llm.invoke(messages)
-    return str(response.content).strip()
+def _strip_editorial_markers(text: str) -> str:
+    """Remove accidental slide labels, timestamps, or markdown from spoken text."""
+    cleaned = re.sub(r"\[?\d{2}:\d{2}:\d{2}(?:[.,]\d{3})?\s*(?:→|-->|-)\s*\d{2}:\d{2}:\d{2}(?:[.,]\d{3})?\]?", "", text)
+    cleaned = re.sub(r"(?im)^\s*(?:\*\*)?(?:स्लाइड|slide)\s*\d+\s*[–\-:|].*$", "", cleaned)
+    cleaned = re.sub(r"[*_`#]+", "", cleaned)
+    return " ".join(cleaned.split()).strip()
+
+
+def _split_into_sentences(text: str) -> list[str]:
+    """Split Hindi/English narration into complete sentences while keeping punctuation."""
+    parts = re.split(r"(?<=[।.?!])\s+", text.strip())
+    return [part.strip() for part in parts if part.strip()]
 
 
 def _split_text_into_chunks(text: str, max_chars: int = 450) -> list[str]:
@@ -192,21 +197,31 @@ def _probe_media_info(ffmpeg_exe: str, media_path: Path) -> dict[str, Any]:
     }
 
 
-def _write_srt_file(
-    subtitles: list[dict[str, Any]], audio_duration: float, srt_path: Path
-) -> None:
-    """Write Hindi subtitle segments to an .srt file paced across audio_duration.
+def _translate_to_hindi(text: str) -> str:
+    """Translate plain narration text into natural, clear spoken Hindi."""
+    llm = _get_llm()
+    messages = [
+        SystemMessage(
+            content=(
+                "You are a professional Hindi translator. Translate the given "
+                "narration script into natural, spoken Hindi (Devanagari script). "
+                "Preserve all facts, meaning, and punctuation without adding new information. "
+                "Return only the clean spoken Hindi text without headings, slide numbers, or markdown."
+            )
+        ),
+        HumanMessage(content=text),
+    ]
+    response = llm.invoke(messages)
+    return _strip_editorial_markers(str(response.content))
 
-    Note: Timings are evenly estimated across the voiceover duration, not
-    word-level audio-aligned.
-    """
-    segment_count = len(subtitles)
-    segment_duration = audio_duration / segment_count
+
+def _write_srt_file(subtitles: list[dict[str, Any]], srt_path: Path) -> None:
+    """Write Hindi subtitle segments to an .srt file using their aligned timestamps."""
     lines: list[str] = []
 
     for index, sub in enumerate(subtitles, start=1):
-        start_sec = (index - 1) * segment_duration
-        end_sec = audio_duration if index == segment_count else index * segment_duration
+        start_sec = float(sub.get("start_seconds", 0.0))
+        end_sec = float(sub.get("end_seconds", start_sec + 2.0))
         text = str(sub.get("text", "")).strip()
         lines.append(
             f"{index}\n"
@@ -220,11 +235,6 @@ def _write_srt_file(
 def _escape_ffmpeg_filter_path(path: Path) -> str:
     """Escape special characters in a file path for FFmpeg filter arguments."""
     return str(path).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
-
-
-# ---------------------------------------------------------------------------
-# LangGraph Workflow Nodes
-# ---------------------------------------------------------------------------
 
 
 def receive_content(state: GraphState) -> dict[str, Any]:
@@ -274,13 +284,14 @@ def prepare_content(state: GraphState) -> dict[str, Any]:
                     "- Preserve all important facts and core meaning.\n"
                     "- Do NOT invent facts, statistics, or claims not present in the source.\n"
                     "- Write in clear, natural spoken sentences.\n"
-                    "- Return only the narration script text."
+                    "- Do NOT include slide numbers, scene titles, timestamps, headings, or markdown.\n"
+                    "- Return only the clean spoken narration script text."
                 )
             ),
             HumanMessage(content=user_content),
         ]
         response = llm.invoke(messages)
-        script = str(response.content).strip()
+        script = _strip_editorial_markers(str(response.content))
 
         if not script:
             return _fail("LLM returned an empty narration script.")
@@ -306,7 +317,11 @@ def generate_scenes(state: GraphState) -> dict[str, Any]:
                     "3 to 6 logical slideshow scenes.\n"
                     "Rules:\n"
                     "- Number scenes sequentially starting at 1.\n"
+                    "- Provide a short scene_title (2-5 words) for each slide.\n"
                     "- Provide a short description for each scene.\n"
+                    "- Provide narration_text: the exact spoken story sentences for this scene "
+                    "(plain text only, NO slide numbers, titles, timestamps, or markdown).\n"
+                    "- Together, the scenes' narration_text must cover the whole script in order.\n"
                     "- Provide a detailed visual image_prompt for an AI image generator "
                     "(no text or watermarks in the image)."
                 )
@@ -332,16 +347,20 @@ def generate_scenes(state: GraphState) -> dict[str, Any]:
                     f"Scene numbers must be sequential starting at 1 "
                     f"(expected {expected_number}, got {scene.scene_number})."
                 )
+            scene_title = _strip_editorial_markers(scene.scene_title) or f"Scene {expected_number}"
             description = scene.description.strip()
+            narration_text = _strip_editorial_markers(scene.narration_text)
             image_prompt = scene.image_prompt.strip()
-            if not description or not image_prompt:
+            if not description or not narration_text or not image_prompt:
                 return _fail(
-                    f"Scene {expected_number} has an empty description or image_prompt."
+                    f"Scene {expected_number} has an empty description, narration_text, or image_prompt."
                 )
             validated_scenes.append(
                 {
                     "scene_number": scene.scene_number,
+                    "scene_title": scene_title,
                     "description": description,
+                    "narration_text": narration_text,
                     "image_prompt": image_prompt,
                 }
             )
@@ -371,6 +390,9 @@ def generate_images(state: GraphState) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {api_token}"}
 
     IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    # Remove stale scene images from previous runs so fewer-scene runs stay clean
+    for old_img in IMAGES_DIR.glob("scene_*.png"):
+        old_img.unlink()
     image_paths: list[str] = []
 
     try:
@@ -413,8 +435,86 @@ def generate_images(state: GraphState) -> dict[str, Any]:
         return _fail(f"Failed to generate images: {exc}")
 
 
+def translate_to_hindi(state: GraphState) -> dict[str, Any]:
+    """Translate each scene's narration and title into Hindi without mixing metadata."""
+    scenes = state.get("scenes", [])
+    narration_script = state.get("narration_script", "").strip()
+
+    if not scenes and not narration_script:
+        return _fail("Cannot translate to Hindi: scenes and narration_script are empty.")
+
+    try:
+        # If scenes carry narration_text, translate per-scene so slides stay aligned
+        if scenes and all(str(s.get("narration_text", "")).strip() for s in scenes):
+            llm = _get_llm()
+            structured_llm = llm.with_structured_output(TranslatedSceneList)
+            scene_payload = "\n\n".join(
+                f"Scene {s['scene_number']} ({s.get('scene_title', '')}): {s['narration_text']}"
+                for s in scenes
+            )
+            messages = [
+                SystemMessage(
+                    content=(
+                        "You are a warm, engaging Hindi storyteller. Translate each scene's "
+                        "title into `scene_title` and its narration into `text` in natural, "
+                        "conversational spoken Hindi (Devanagari script).\n"
+                        "Rules:\n"
+                        "- Sound like a human narrator telling a story to an audience, not a stiff textbook.\n"
+                        "- Use natural, everyday Hindi phrasing and short, easy-to-follow sentences.\n"
+                        "- Use clear punctuation (।, comma, ?, !) for natural speaking pauses.\n"
+                        "- Preserve all facts and meaning without inventing information.\n"
+                        "- Keep `text` strictly as clean spoken story narration: NO slide numbers, "
+                        "NO titles, NO timestamps, NO markdown."
+                    )
+                ),
+                HumanMessage(content=scene_payload),
+            ]
+            result = structured_llm.invoke(messages)
+            if not isinstance(result, TranslatedSceneList) or len(result.segments) != len(scenes):
+                return _fail("Hindi translation did not return matching segments for all scenes.")
+
+            segments: list[dict[str, Any]] = []
+            for expected_num, seg in enumerate(result.segments, start=1):
+                clean_text = _strip_editorial_markers(seg.text)
+                if not clean_text:
+                    return _fail(f"Hindi translation returned empty text for scene {expected_num}.")
+                segments.append(
+                    {
+                        "scene_number": expected_num,
+                        "scene_title": _strip_editorial_markers(seg.scene_title) or f"दृश्य {expected_num}",
+                        "text": clean_text,
+                        "start_time": 0.0,
+                        "end_time": 0.0,
+                    }
+                )
+            hindi_script = " ".join(seg["text"] for seg in segments)
+            return {
+                "hindi_script": hindi_script,
+                "narration_segments": segments,
+            }
+
+        # Fallback for simple single-string narration without per-scene text
+        hindi_script = _translate_to_hindi(narration_script)
+        if not hindi_script:
+            return _fail("Hindi translation returned an empty script.")
+        return {
+            "hindi_script": hindi_script,
+            "narration_segments": [
+                {
+                    "scene_number": 1,
+                    "scene_title": "कथा",
+                    "text": hindi_script,
+                    "start_time": 0.0,
+                    "end_time": 0.0,
+                }
+            ],
+        }
+    except Exception as exc:
+        return _fail(f"Failed to translate narration script to Hindi: {exc}")
+
+
 def generate_voiceover(state: GraphState) -> dict[str, Any]:
-    """Generate Hindi voiceover MP3 audio using the official Sarvam AI SDK."""
+    """Generate Hindi MP3 voiceover per narration segment and measure exact timings."""
     sarvam_api_key = os.getenv("SARVAM_API_KEY", "").strip()
     sarvam_model = os.getenv("SARVAM_MODEL", "").strip()
     sarvam_speaker = os.getenv("SARVAM_SPEAKER", "").strip()
@@ -426,47 +526,144 @@ def generate_voiceover(state: GraphState) -> dict[str, Any]:
         )
 
     try:
-        # Reuse hindi_script if already present; otherwise translate narration_script.
-        hindi_script = state.get("hindi_script", "").strip()
-        if not hindi_script:
-            narration_script = state.get("narration_script", "").strip()
-            if not narration_script:
-                return _fail(
-                    "Cannot generate voiceover: both hindi_script and narration_script are empty."
-                )
-            hindi_script = _translate_to_hindi(narration_script)
+        segments = [dict(seg) for seg in state.get("narration_segments", [])]
+        hindi_script = _strip_editorial_markers(state.get("hindi_script", ""))
+
+        if not segments:
             if not hindi_script:
-                return _fail("Hindi translation returned an empty script.")
+                return _fail(
+                    "Cannot generate voiceover: narration_segments and hindi_script are empty."
+                )
+            segments = [
+                {
+                    "scene_number": 1,
+                    "scene_title": "कथा",
+                    "text": hindi_script,
+                    "start_time": 0.0,
+                    "end_time": 0.0,
+                }
+            ]
 
-        chunks = _split_text_into_chunks(hindi_script, max_chars=450)
-        if not chunks:
-            return _fail("Could not split Hindi script into audio chunks.")
-
+        ffmpeg_exe = _get_ffmpeg_executable()
         client = SarvamAI(api_subscription_key=sarvam_api_key)
-        mp3_chunks: list[bytes] = []
+        sentence_mp3_paths: list[Path] = []
+        current_time = 0.0
 
-        for chunk in chunks:
-            # convert_stream returns an Iterator[bytes] of MP3 audio chunks
-            audio_stream = client.text_to_speech.convert_stream(
-                text=chunk,
-                language_code="hi-IN",
-                speaker=sarvam_speaker,
-                model=sarvam_model,
-                pace=1,
-                speech_sample_rate=24000,
-                output_audio_codec="mp3",
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for seg_index, seg in enumerate(segments, start=1):
+                clean_text = _strip_editorial_markers(str(seg.get("text", "")))
+                if not clean_text:
+                    return _fail(f"Narration segment {seg_index} has empty Hindi text.")
+                seg["text"] = clean_text
+
+                sentences = _split_into_sentences(clean_text) or [clean_text]
+                seg_start = current_time
+                sentence_timings: list[dict[str, Any]] = []
+
+                for sent_idx, sentence in enumerate(sentences, start=1):
+                    sub_chunks = _split_text_into_chunks(sentence, max_chars=450)
+                    sent_mp3_parts: list[bytes] = []
+
+                    for chunk in sub_chunks:
+                        audio_stream = client.text_to_speech.convert_stream(
+                            text=chunk,
+                            language_code="hi-IN",
+                            speaker=sarvam_speaker,
+                            model=sarvam_model,
+                            pace=0.95,
+                            temperature=0.75,
+                            enable_preprocessing=True,
+                            speech_sample_rate=24000,
+                            output_audio_codec="mp3",
+                        )
+                        chunk_bytes = b"".join(audio_stream)
+                        if not chunk_bytes:
+                            return _fail("Sarvam AI returned an empty audio stream.")
+                        sent_mp3_parts.append(chunk_bytes)
+
+                    sent_bytes = b"".join(sent_mp3_parts)
+                    sent_path = Path(tmpdir) / f"seg_{seg_index}_sent_{sent_idx}.mp3"
+                    sent_path.write_bytes(sent_bytes)
+                    sent_duration = _probe_media_info(ffmpeg_exe, sent_path)["duration_seconds"]
+                    if sent_duration <= 0:
+                        return _fail(
+                            f"Could not measure audio duration for scene {seg_index}, sentence {sent_idx}."
+                        )
+
+                    sent_start = round(current_time, 3)
+                    current_time += sent_duration
+                    sent_end = round(current_time, 3)
+                    sentence_timings.append(
+                        {
+                            "text": sentence,
+                            "start_time": sent_start,
+                            "end_time": sent_end,
+                        }
+                    )
+                    sentence_mp3_paths.append(sent_path)
+
+                seg["start_time"] = round(seg_start, 3)
+                seg["end_time"] = round(current_time, 3)
+                seg["sentence_timings"] = sentence_timings
+
+            AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+            audio_path = AUDIO_DIR / "voiceover_hi.mp3"
+            if audio_path.is_file():
+                audio_path.unlink()
+
+            # Combine sentence MP3s via FFmpeg concat demuxer so the final file
+            # is a single clean MP3 stream without raw-concatenation header glitches.
+            concat_audio_file = Path(tmpdir) / "concat_audio.txt"
+            concat_audio_lines = [
+                f"file '{str(p.resolve()).replace(chr(39), chr(39) + chr(92) + chr(39) + chr(39))}'"
+                for p in sentence_mp3_paths
+            ]
+            concat_audio_file.write_text("\n".join(concat_audio_lines) + "\n", encoding="utf-8")
+            proc = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(concat_audio_file),
+                    "-c:a",
+                    "libmp3lame",
+                    "-ar",
+                    "24000",
+                    "-b:a",
+                    "128k",
+                    str(audio_path.resolve()),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
             )
-            chunk_bytes = b"".join(audio_stream)
-            if not chunk_bytes:
-                return _fail("Sarvam AI returned an empty audio stream.")
-            mp3_chunks.append(chunk_bytes)
+            if proc.returncode != 0:
+                return _fail(f"FFmpeg failed while combining audio chunks: {proc.stderr[-400:]}")
 
-        AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-        audio_path = AUDIO_DIR / "voiceover_hi.mp3"
-        audio_path.write_bytes(b"".join(mp3_chunks))
+        final_audio_info = _probe_media_info(ffmpeg_exe, audio_path)
+        final_duration = final_audio_info["duration_seconds"]
+        if not final_audio_info["has_audio"] or final_duration <= 0:
+            return _fail("Combined voiceover MP3 is missing a valid audio stream.")
+
+        # Normalize segment/sentence timings to match the exact combined MP3 duration
+        if current_time > 0 and abs(final_duration - current_time) > 0.01:
+            scale = final_duration / current_time
+            for seg in segments:
+                seg["start_time"] = round(seg["start_time"] * scale, 3)
+                seg["end_time"] = round(seg["end_time"] * scale, 3)
+                for st_item in seg.get("sentence_timings", []):
+                    st_item["start_time"] = round(st_item["start_time"] * scale, 3)
+                    st_item["end_time"] = round(st_item["end_time"] * scale, 3)
+
+        clean_hindi_script = " ".join(seg["text"] for seg in segments)
 
         return {
-            "hindi_script": hindi_script,
+            "hindi_script": clean_hindi_script,
+            "narration_segments": segments,
             "generated_audio": str(audio_path),
         }
     except ApiError as exc:
@@ -475,50 +672,86 @@ def generate_voiceover(state: GraphState) -> dict[str, Any]:
         return _fail(f"Failed to generate Hindi voiceover via Sarvam AI: {exc}")
 
 
-def translate_to_hindi(state: GraphState) -> dict[str, Any]:
-    """Translate the English narration script into Hindi and store in hindi_script."""
-    narration_script = state.get("narration_script", "").strip()
-    if not narration_script:
-        return _fail("Cannot translate to Hindi: narration_script is empty.")
-
-    try:
-        hindi_script = _translate_to_hindi(narration_script)
-        if not hindi_script:
-            return _fail("Hindi translation returned an empty script.")
-        return {"hindi_script": hindi_script}
-    except Exception as exc:
-        return _fail(f"Failed to translate narration script to Hindi: {exc}")
-
-
 def generate_subtitles(state: GraphState) -> dict[str, Any]:
-    """Generate segmented Hindi subtitles by reusing state['hindi_script']."""
+    """Generate audio-aligned Hindi subtitles from narration_segments (exact spoken text)."""
+    segments = state.get("narration_segments", [])
     hindi_script = state.get("hindi_script", "").strip()
-    if not hindi_script:
-        return _fail("Cannot generate subtitles: hindi_script is empty.")
+
+    if not segments and not hindi_script:
+        return _fail("Cannot generate subtitles: narration_segments and hindi_script are empty.")
 
     try:
-        segments = _split_text_into_chunks(hindi_script, max_chars=80)
         if not segments:
-            return _fail("Failed to split hindi_script into subtitle segments.")
+            segments = [
+                {
+                    "scene_number": 1,
+                    "scene_title": "कथा",
+                    "text": hindi_script,
+                    "start_time": 0.0,
+                    "end_time": max(4.0, len(hindi_script) / 15.0),
+                }
+            ]
 
         subtitles: list[dict[str, Any]] = []
-        current_time = 0.0
-        # Note: These are fixed estimated timestamps (4s per segment) for slideshow
-        # display, NOT synchronized to exact word-level audio timings.
-        seconds_per_segment = 4.0
+        sub_index = 1
 
-        for index, text in enumerate(segments, start=1):
-            start_time = _format_timestamp(current_time)
-            end_time = _format_timestamp(current_time + seconds_per_segment)
-            subtitles.append(
+        for seg in segments:
+            sentence_timings = seg.get("sentence_timings") or [
                 {
-                    "index": index,
-                    "start_time": start_time,
-                    "end_time": end_time,
-                    "text": text,
+                    "text": str(seg.get("text", "")).strip(),
+                    "start_time": float(seg.get("start_time", 0.0)),
+                    "end_time": float(seg.get("end_time", 4.0)),
                 }
-            )
-            current_time += seconds_per_segment
+            ]
+
+            for sent in sentence_timings:
+                sent_text = str(sent.get("text", "")).strip()
+                if not sent_text:
+                    continue
+                sent_start = float(sent.get("start_time", 0.0))
+                sent_end = float(sent.get("end_time", sent_start + 3.0))
+                sent_duration = max(0.5, sent_end - sent_start)
+
+                # Each sentence has measured Sarvam MP3 start/end timestamps.
+                # Long sentences (>80 chars) are split into readable lines with
+                # character-proportional timing inside that single sentence's window.
+                lines = _split_text_into_chunks(sent_text, max_chars=80)
+                total_chars = sum(len(line) for line in lines) or 1
+                cursor = sent_start
+
+                for line_idx, line_text in enumerate(lines):
+                    if line_idx == len(lines) - 1:
+                        line_end = sent_end
+                    else:
+                        line_end = cursor + sent_duration * (len(line_text) / total_chars)
+
+                    subtitles.append(
+                        {
+                            "index": sub_index,
+                            "scene_number": seg.get("scene_number", 1),
+                            "scene_title": seg.get("scene_title", ""),
+                            "start_time": _format_timestamp(cursor),
+                            "end_time": _format_timestamp(line_end),
+                            "start_seconds": round(cursor, 3),
+                            "end_seconds": round(line_end, 3),
+                            "text": line_text,
+                        }
+                    )
+                    sub_index += 1
+                    cursor = line_end
+
+        if not subtitles:
+            return _fail("Failed to build subtitle segments from Hindi narration.")
+
+        # Validate strictly chronological, non-overlapping subtitle timestamps
+        prev_end = 0.0
+        for sub in subtitles:
+            if sub["end_seconds"] <= sub["start_seconds"] or sub["start_seconds"] < prev_end - 0.005:
+                return _fail(
+                    f"Invalid or overlapping subtitle timing at index {sub['index']}: "
+                    f"{sub['start_seconds']} -> {sub['end_seconds']}."
+                )
+            prev_end = sub["end_seconds"]
 
         return {"subtitles": subtitles}
     except Exception as exc:
@@ -560,9 +793,24 @@ def assemble_video(state: GraphState) -> dict[str, Any]:
             )
 
         VIDEO_DIR.mkdir(parents=True, exist_ok=True)
-        _write_srt_file(subtitles, audio_duration, SUBTITLES_SRT_PATH)
+        for stale_file in (SUBTITLES_SRT_PATH, FINAL_VIDEO_PATH):
+            if stale_file.is_file():
+                stale_file.unlink()
+        _write_srt_file(subtitles, SUBTITLES_SRT_PATH)
 
-        duration_per_image = audio_duration / len(images)
+        if not SUBTITLES_SRT_PATH.is_file() or SUBTITLES_SRT_PATH.stat().st_size == 0:
+            return _fail("Failed to write subtitles.srt.")
+
+        segments = state.get("narration_segments", [])
+        if len(segments) == len(images):
+            image_durations = [
+                max(0.5, float(seg["end_time"]) - float(seg["start_time"]))
+                for seg in segments
+            ]
+        else:
+            equal_duration = audio_duration / len(images)
+            image_durations = [equal_duration] * len(images)
+
         srt_escaped = _escape_ffmpeg_filter_path(SUBTITLES_SRT_PATH.resolve())
         font_dir_part = (
             f":fontsdir='{_escape_ffmpeg_filter_path(HINDI_FONT_DIR)}'"
@@ -570,11 +818,14 @@ def assemble_video(state: GraphState) -> dict[str, Any]:
             else ""
         )
         subtitle_style = (
-            "FontName=Noto Sans Devanagari,FontSize=22,"
+            "FontName=Noto Sans Devanagari,FontSize=20,"
             "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
-            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=30"
+            "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=28"
         )
+        # Generate 25 fps BEFORE the subtitles filter so FFmpeg evaluates
+        # SRT timestamps on every video frame, not just once per slide image.
         video_filter = (
+            "fps=25,"
             "scale=1280:720:force_original_aspect_ratio=decrease,"
             "pad=1280:720:(ow-iw)/2:(oh-ih)/2:black,"
             "setsar=1,"
@@ -584,10 +835,10 @@ def assemble_video(state: GraphState) -> dict[str, Any]:
         with tempfile.TemporaryDirectory() as tmpdir:
             concat_file = Path(tmpdir) / "concat_images.txt"
             concat_lines: list[str] = []
-            for img in images:
+            for img, img_duration in zip(images, image_durations):
                 abs_img = str(Path(img).resolve()).replace("'", "'\\''")
                 concat_lines.append(f"file '{abs_img}'")
-                concat_lines.append(f"duration {duration_per_image:.6f}")
+                concat_lines.append(f"duration {img_duration:.6f}")
             # FFmpeg concat demuxer requires repeating the final file without duration
             last_img = str(Path(images[-1]).resolve()).replace("'", "'\\''")
             concat_lines.append(f"file '{last_img}'")
@@ -610,8 +861,6 @@ def assemble_video(state: GraphState) -> dict[str, Any]:
                 "libx264",
                 "-pix_fmt",
                 "yuv420p",
-                "-r",
-                "25",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -628,60 +877,27 @@ def assemble_video(state: GraphState) -> dict[str, Any]:
             if proc.returncode != 0:
                 return _fail(f"FFmpeg failed while assembling video: {proc.stderr[-500:]}")
 
-        return {"generated_video": str(FINAL_VIDEO_PATH)}
+        if not FINAL_VIDEO_PATH.is_file() or FINAL_VIDEO_PATH.stat().st_size == 0:
+            return _fail(f"Final MP4 video was not created at '{FINAL_VIDEO_PATH}'.")
+
+        video_info = _probe_media_info(ffmpeg_exe, FINAL_VIDEO_PATH)
+        if not video_info["has_video"] or not video_info["has_audio"]:
+            return _fail(
+                f"Final MP4 '{FINAL_VIDEO_PATH}' must contain both video and audio streams "
+                f"(has_video={video_info['has_video']}, has_audio={video_info['has_audio']})."
+            )
+        if abs(video_info["duration_seconds"] - audio_duration) > 1.5:
+            return _fail(
+                f"Final MP4 duration ({video_info['duration_seconds']:.2f}s) does not match "
+                f"audio duration ({audio_duration:.2f}s)."
+            )
+
+        return {
+            "generated_video": str(FINAL_VIDEO_PATH),
+            "status": "completed",
+            "error_message": None,
+        }
     except subprocess.TimeoutExpired:
         return _fail("FFmpeg timed out while assembling the final MP4 video.")
     except Exception as exc:
         return _fail(f"Failed to assemble video: {exc}")
-
-
-def finalize_output(state: GraphState) -> dict[str, Any]:
-    """Verify all generated slideshow and video files exist and are valid."""
-    images = state.get("generated_images", [])
-    audio = state.get("generated_audio", "")
-    subtitles = state.get("subtitles", [])
-    video = state.get("generated_video", "")
-
-    if not images:
-        return _fail("Cannot finalize output: no generated images found.")
-
-    missing_images = [img for img in images if not Path(img).is_file()]
-    if missing_images:
-        return _fail(
-            f"Cannot finalize output: missing image file(s): {', '.join(missing_images)}."
-        )
-
-    if not audio or not Path(audio).is_file() or Path(audio).stat().st_size == 0:
-        return _fail(f"Cannot finalize output: valid audio file not found at '{audio}'.")
-
-    if not subtitles or not SUBTITLES_SRT_PATH.is_file() or SUBTITLES_SRT_PATH.stat().st_size == 0:
-        return _fail("Cannot finalize output: subtitle data or subtitles.srt file is missing.")
-
-    if not video or not Path(video).is_file() or Path(video).stat().st_size == 0:
-        return _fail(f"Cannot finalize output: final MP4 video not found at '{video}'.")
-
-    try:
-        ffmpeg_exe = _get_ffmpeg_executable()
-        audio_info = _probe_media_info(ffmpeg_exe, Path(audio))
-        if not audio_info["has_audio"]:
-            return _fail(f"Cannot finalize output: '{audio}' contains no audio stream.")
-
-        video_info = _probe_media_info(ffmpeg_exe, Path(video))
-        if not video_info["has_video"] or not video_info["has_audio"]:
-            return _fail(
-                f"Cannot finalize output: '{video}' must contain both video and audio streams "
-                f"(has_video={video_info['has_video']}, has_audio={video_info['has_audio']})."
-            )
-    except FileNotFoundError as exc:
-        return _fail(str(exc))
-    except Exception as exc:
-        return _fail(f"Failed to validate final media streams: {exc}")
-
-    return {
-        "generated_images": images,
-        "generated_audio": audio,
-        "subtitles": subtitles,
-        "generated_video": video,
-        "status": "completed",
-        "error_message": None,
-    }

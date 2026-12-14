@@ -12,7 +12,6 @@ from langgraph.graph import END, START, StateGraph
 
 from app.workflow.nodes import (
     assemble_video,
-    finalize_output,
     generate_images,
     generate_scenes,
     generate_subtitles,
@@ -45,7 +44,6 @@ def build_workflow() -> Any:
         ("generate_voiceover", generate_voiceover),
         ("generate_subtitles", generate_subtitles),
         ("assemble_video", assemble_video),
-        ("finalize_output", finalize_output),
     ]
 
     for name, node_fn in pipeline:
@@ -67,8 +65,8 @@ def build_workflow() -> Any:
             },
         )
 
-    # Finalize always leads to END
-    graph.add_edge("finalize_output", END)
+    # Assemble video always leads to END
+    graph.add_edge("assemble_video", END)
 
     return graph.compile()
 
@@ -85,6 +83,7 @@ def run_workflow(user_content: str) -> GraphState:
         "user_content": user_content,
         "narration_script": "",
         "hindi_script": "",
+        "narration_segments": [],
         "scenes": [],
         "generated_images": [],
         "generated_audio": "",

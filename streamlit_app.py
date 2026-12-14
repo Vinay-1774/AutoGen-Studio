@@ -57,11 +57,19 @@ def _render_slideshow_result(result: dict[str, Any]) -> None:
             st.warning(f"Audio file not found: {audio_path}")
 
     if subtitles:
-        with st.expander("Hindi Subtitles", expanded=True):
+        with st.expander("Hindi Subtitles & Slide Timing", expanded=True):
+            current_scene = None
             for sub in subtitles:
-                st.markdown(
-                    f"**[{sub.get('start_time')} → {sub.get('end_time')}]** {sub.get('text')}"
-                )
+                scene_num = sub.get("scene_number")
+                scene_title = sub.get("scene_title", "")
+                time_range = f"[{sub.get('start_time')} → {sub.get('end_time')}]"
+                if scene_num and scene_num != current_scene:
+                    current_scene = scene_num
+                    title_part = f" – {scene_title}" if scene_title else ""
+                    st.markdown(f"{time_range} **स्लाइड {scene_num}{title_part}**")
+                    st.markdown(sub.get("text", ""))
+                else:
+                    st.markdown(f"{time_range} {sub.get('text', '')}")
 
 
 def main() -> None:
