@@ -17,7 +17,6 @@ from sarvamai.core.api_error import ApiError
 
 from app.workflow.state import GraphState
 
-# Load environment variables from .env into os.environ (override stale shell/session values)
 load_dotenv(override=True)
 
 MIN_CONTENT_LENGTH = 50
