@@ -10,3 +10,7 @@ __pycache__/
 
 # Generated slideshow outputs
 output/
+
+# Frontend build and dependencies
+frontend/node_modules/
+frontend/dist/
